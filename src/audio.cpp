@@ -43,11 +43,18 @@ constexpr uint32_t pwm_period = 255;
 constexpr uint32_t max_dma_count = 0x0fffffff;
 
 // the tone table is read as a ring of 1 << ring_bits bytes
-constexpr uint32_t ring_bits = 4;
+constexpr uint32_t ring_bits = 5;
 static_assert((1u << ring_bits) == Audio::tone_len, "ring size");
 
 constexpr uint32_t tone_min_hz = 150;
 constexpr uint32_t tone_max_hz = 6000;
+
+// One cycle of a sine in Audio::tone_len (32) samples, peak 127
+constexpr int8_t sine_table[Audio::tone_len] = {
+    0, 25, 49, 71, 90, 106, 117, 125, 127, 125, 117, 106, 90, 71, 49, 25,
+    0, -25, -49, -71, -90, -106, -117, -125, -127, -125, -117, -106, -90, -71, -49, -25
+};
+static_assert(Audio::tone_len == 32, "sine_table is for 32 samples");
 
 
 // Smoothstep ramp, 0 up to mid_level: level after r samples is up[r - 1]
@@ -500,9 +507,16 @@ void Audio::load(const Body &body)
 {
     _body = body;
     if (body.tone) {
-        for (uint32_t i = 0; i < tone_len / 2; i++) {
-            _tone_buf[i] = uint8_t(mid_level + body.amplitude);
-            _tone_buf[i + tone_len / 2] = uint8_t(mid_level - body.amplitude);
+        for (uint32_t i = 0; i < tone_len; i++) {
+            if (body.shape == Shape::Sine) {
+                // amplitude * sine / 127, rounded away from 0
+                const int32_t v = int32_t(body.amplitude) * sine_table[i];
+                const int32_t r = (v >= 0) ? (v + 63) / 127 : -((-v + 63) / 127);
+                _tone_buf[i] = uint8_t(mid_level + r);
+            } else {
+                _tone_buf[i] = uint8_t(i < tone_len / 2 ? mid_level + body.amplitude
+                                                        : mid_level - body.amplitude);
+            }
         }
     }
 }
@@ -543,7 +557,7 @@ void Audio::play(const uint8_t *data, uint32_t len, bool loop)
     if (_ch < 0 || data == nullptr || len == 0)
         return;
 
-    const Body body{data, len, loop, false, 0, 0};
+    const Body body{data, len, loop, false, 0, 0, Shape::Square};
 
     const uint32_t irq_state = save_and_disable_interrupts();
     begin_play(body);
@@ -551,7 +565,7 @@ void Audio::play(const uint8_t *data, uint32_t len, bool loop)
 }
 
 
-void Audio::play_tone(uint32_t freq_hz, uint8_t amplitude)
+void Audio::play_tone(uint32_t freq_hz, uint8_t amplitude, Shape shape)
 {
     if (_ch < 0)
         return;
@@ -565,7 +579,8 @@ void Audio::play_tone(uint32_t freq_hz, uint8_t amplitude)
     if (amplitude > 127)
         amplitude = 127;
 
-    const Body body{nullptr, 0, true, true, freq_hz * tone_len, amplitude};
+    const Body body{nullptr, 0, true, true, freq_hz * tone_len, amplitude,
+                    shape};
 
     const uint32_t irq_state = save_and_disable_interrupts();
     begin_play(body);

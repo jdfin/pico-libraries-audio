@@ -23,6 +23,7 @@ static void help()
     printf("4      play siren, looping\n");
     printf("d      droid chatter: random phrases with random gaps, until stopped\n");
     printf("t      play square tone at the current frequency\n");
+    printf("n      play sine tone at the current frequency\n");
     printf("[ ]    tone frequency down/up one semitone (restarts the tone)\n");
     printf("x      stop (stay awake)\n");
     printf("i      show state\n");
@@ -116,6 +117,7 @@ int main()
 
     uint32_t tone_hz = 440;
     bool tone_on = false;
+    Audio::Shape tone_shape = Audio::Shape::Square;
     Chatter chatter;
 
     while (true) {
@@ -166,9 +168,12 @@ int main()
                 }
                 break;
             case 't':
+            case 'n':
                 tone_on = true;
-                audio.play_tone(tone_hz);
-                printf("tone %lu Hz\n", (unsigned long)tone_hz);
+                tone_shape = (c == 'n') ? Audio::Shape::Sine : Audio::Shape::Square;
+                audio.play_tone(tone_hz, 64, tone_shape);
+                printf("%s tone %lu Hz\n",
+                       (c == 'n') ? "sine" : "square", (unsigned long)tone_hz);
                 break;
             case '[':
             case ']': {
@@ -183,7 +188,7 @@ int main()
                 if (tone_hz > 6000)
                     tone_hz = 6000;
                 if (tone_on)
-                    audio.play_tone(tone_hz);
+                    audio.play_tone(tone_hz, 64, tone_shape);
                 printf("tone %lu Hz\n", (unsigned long)tone_hz);
                 break;
             }

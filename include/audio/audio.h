@@ -91,11 +91,17 @@ public:
     }
     void play(const uint8_t *data, uint32_t len, bool loop = false);
 
-    // Play a square wave until stop() or another play(). Needs no sound data;
-    // generated from a tiny table in RAM and the DMA pacing rate. About 150 Hz
+    enum class Shape : uint8_t {
+        Square, // bright: strong odd harmonics, can sound harsh above ~1 kHz
+        Sine, // pure
+    };
+
+    // Play a tone until stop() or another play(). Needs no sound data; it is
+    // generated from a small table in RAM and the DMA pacing rate. About 150 Hz
     // up to about 6 kHz; outside that it is clamped. amplitude is the peak
     // deviation from mid-level (1..127).
-    void play_tone(uint32_t freq_hz, uint8_t amplitude = 64);
+    void play_tone(uint32_t freq_hz, uint8_t amplitude = 64,
+                   Shape shape = Shape::Square);
 
     // Stop whatever is playing, ramping down to silence. The audio stays awake.
     void stop();
@@ -113,9 +119,9 @@ public:
     // Samples in the ramp that starts, stops and interrupts sounds.
     static constexpr uint32_t ramp_len = 64;
 
-    // Samples in the RAM table for play_tone(); a ring, so must be a power of 2
-    // and the ring size must match (see audio.cpp).
-    static constexpr uint32_t tone_len = 16;
+    // Samples in the RAM table for play_tone(): one cycle, read as a ring, so
+    // it must be a power of 2 that matches ring_bits in audio.cpp.
+    static constexpr uint32_t tone_len = 32;
 
 private:
 
@@ -142,6 +148,7 @@ private:
         bool tone;
         uint32_t tone_rate_hz; // dma rate for a tone
         uint8_t amplitude; // for a tone
+        Shape shape; // for a tone
     };
 
     // hardware
