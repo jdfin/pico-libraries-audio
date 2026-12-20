@@ -1,0 +1,27 @@
+;
+; 8-bit PWM audio, one sample per PWM cycle at most.
+;
+; Every cycle the state machine takes a new 8-bit sample from the TX FIFO if
+; there is one; if the FIFO is empty it keeps using the last sample (X is
+; copied back into the OSR by "pull noblock"). That lets a slow DMA stream
+; (e.g. 16 kHz) feed a fast PWM carrier: each sample just repeats for a number
+; of carrier cycles.
+;
+; The pin is high for (sample + 1) of 256 counts. The ISR holds the PWM period
+; (255) and is loaded by the C++ code. The cycle is 3 + 256 * 2 = 515 clocks,
+; so the carrier is clk_sys / 515 (about 291 kHz at 150 MHz).
+;
+
+.program audio_pwm
+.side_set 1 opt
+
+    pull noblock    side 0  ; new sample from FIFO, or X (last sample) if empty
+    out x, 8                ; sample is in the low 8 bits
+    mov y, isr              ; y = period (255)
+countloop:
+    jmp x!=y noset
+    jmp skip        side 1  ; y == x: pin goes high and stays high
+noset:
+    nop                     ; keep both paths the same length
+skip:
+    jmp y-- countloop

@@ -1,0 +1,7 @@
+[
+    { "name": "beep",   "type": "tone", "freq": 1000, "ms": 150, "shape": "square", "gain": 0.3 },
+    { "name": "click",  "type": "tone", "freq": 2000, "ms": 12,  "shape": "square", "gain": 0.3, "fade_ms": 1 },
+    { "name": "sweep",  "type": "tone", "freq": 440, "freq_end": 880, "ms": 600, "shape": "sine", "gain": 0.5 },
+    { "name": "siren",  "type": "tone", "freq": 500, "freq_end": 1000, "ms": 1200, "pingpong": true,
+      "shape": "sine", "gain": 0.4, "loop": true }
+]
