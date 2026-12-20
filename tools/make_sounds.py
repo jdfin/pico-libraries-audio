@@ -24,12 +24,24 @@ Each sound has "name" and "type":
                   scales the original
       "dc_remove" subtract the mean (default true)
 
-  Both:
+  "type": "droid"
+      "seed"      random seed (default 1000); each phrase is different
+      "count"     how many phrases (default 1). With count > 1 the sounds are
+                  named <name>_0, <name>_1, ..., and sound.h also gets
+                  sound_<name>_list[] (pointers to them) and
+                  sound_<name>_count. Phrases use seeds seed, seed + 1, ...
+                  Each is a few random chirps, warbles, blips, burbles and
+                  whistles, shaped for a small speaker, at most about 0.6 s.
+                  (Ported from the original tools/make_sounds.py.)
+
+  All types:
       "gain"      0..1, fraction of full scale (default 0.5). Full scale is
                   loud; most sounds want 0.1 to 0.5.
       "fade_ms"   fade in and out, in milliseconds (default 2; 0 for none)
       "loop"      true: make the sound safe to loop (tones only: cut at a whole
                   number of cycles, and no fade)
+      "dither"    add TPDF dither when going to 8 bits (default true, except
+                  for tones)
 
 Also, with --wav-dir, writes each sound as <name>.wav there to listen to.
 """
@@ -39,6 +51,7 @@ import array
 import json
 import math
 import os
+import random
 import re
 import sys
 import wave
@@ -93,6 +106,200 @@ def gen_tone(spec):
     if spec.get("loop", False) and cycle_starts:
         out = out[: cycle_starts[-1]]  # ends just before a new cycle begins
     return out
+
+
+# ---------------------------------------------------------------------------
+# droid chatter (ported from the original tools/make_sounds.py)
+# ---------------------------------------------------------------------------
+
+HIGHPASS_HZ = 400  # the speaker can't reproduce much below ~500 Hz
+SHELF_HZ = 3000  # slight treble lift
+SHELF_DB = 3.0
+RMS_LIMIT = 0.70  # keep loud (square-ish) sounds from being much louder than a sine
+
+# Slightly bright timbre: the fundamental carries well on a small speaker, the
+# 2nd and 3rd harmonics add presence.
+DROID_PARTIALS = ((1, 1.0), (2, 0.22), (3, 0.08))
+
+
+def n_samples(seconds):
+    return max(1, int(round(seconds * RATE)))
+
+
+class Biquad:
+    """RBJ cookbook biquad, direct form I."""
+
+    def __init__(self, b0, b1, b2, a0, a1, a2):
+        self.b = (b0 / a0, b1 / a0, b2 / a0)
+        self.a = (a1 / a0, a2 / a0)
+
+    @classmethod
+    def highpass(cls, f, q=0.7071):
+        w = 2 * math.pi * f / RATE
+        alpha = math.sin(w) / (2 * q)
+        c = math.cos(w)
+        return cls((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + alpha, -2 * c, 1 - alpha)
+
+    @classmethod
+    def high_shelf(cls, f, gain_db, s=1.0):
+        a = 10 ** (gain_db / 40)
+        w = 2 * math.pi * f / RATE
+        c = math.cos(w)
+        alpha = math.sin(w) / 2 * math.sqrt((a + 1 / a) * (1 / s - 1) + 2)
+        sa = 2 * math.sqrt(a) * alpha
+        return cls(
+            a * ((a + 1) + (a - 1) * c + sa),
+            -2 * a * ((a - 1) + (a + 1) * c),
+            a * ((a + 1) + (a - 1) * c - sa),
+            (a + 1) - (a - 1) * c + sa,
+            2 * ((a - 1) - (a + 1) * c),
+            (a + 1) - (a - 1) * c - sa,
+        )
+
+    def run(self, x):
+        b0, b1, b2 = self.b
+        a1, a2 = self.a
+        x1 = x2 = y1 = y2 = 0.0
+        out = []
+        for v in x:
+            y = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2, x1 = x1, v
+            y2, y1 = y1, y
+            out.append(y)
+        return out
+
+
+def edge_fade(x, attack_s, release_s):
+    """Raised-cosine fade in and out, in place."""
+    na = min(len(x), n_samples(attack_s))
+    nr = min(len(x), n_samples(release_s))
+    for i in range(na):
+        x[i] *= 0.5 - 0.5 * math.cos(math.pi * i / na)
+    for i in range(nr):
+        x[len(x) - 1 - i] *= 0.5 - 0.5 * math.cos(math.pi * i / nr)
+    return x
+
+
+def osc(freqs, partials=((1, 1.0),), phase=0.0):
+    """Phase-continuous oscillator following a per-sample frequency list.
+
+    partials: (harmonic number, amplitude). Harmonics above 0.45 * RATE are
+    dropped sample by sample, so sweeps stay alias-free.
+    """
+    out = []
+    nyq = 0.45 * RATE
+    for f in freqs:
+        phase += 2 * math.pi * f / RATE
+        s = 0.0
+        for k, a in partials:
+            if k * f < nyq:
+                s += a * math.sin(k * phase)
+        out.append(s)
+    return out
+
+
+def silence(seconds):
+    return [0.0] * n_samples(seconds)
+
+
+def prim_chirp(rng):
+    dur = rng.uniform(0.04, 0.16)
+    f0, f1 = rng.uniform(900, 4200), rng.uniform(900, 4500)
+    curve = rng.choice((0.5, 1.0, 2.0))
+    n = n_samples(dur)
+    freqs = [f0 * (f1 / f0) ** ((i / n) ** curve) for i in range(n)]
+    return edge_fade(osc(freqs, DROID_PARTIALS), 0.003, 0.006)
+
+
+def prim_warble(rng):
+    dur = rng.uniform(0.08, 0.22)
+    fc = rng.uniform(1400, 3200)
+    depth = rng.uniform(250, 900)
+    rate = rng.uniform(14, 32)
+    n = n_samples(dur)
+    freqs = [fc + depth * math.sin(2 * math.pi * rate * i / RATE) for i in range(n)]
+    return edge_fade(osc(freqs, DROID_PARTIALS), 0.004, 0.010)
+
+
+def prim_blips(rng):
+    out = []
+    for _ in range(rng.randint(2, 5)):
+        n = n_samples(rng.uniform(0.018, 0.045))
+        f = rng.choice((1046, 1318, 1568, 1760, 2093, 2637, 3136, 3520))
+        f *= rng.uniform(0.97, 1.03)
+        out += edge_fade(osc([f] * n, DROID_PARTIALS), 0.002, 0.004)
+        out += silence(rng.uniform(0.008, 0.025))
+    return out
+
+
+def prim_burble(rng):
+    """Random pitch steps with portamento, ring-modulated for an electronic edge."""
+    dur = rng.uniform(0.10, 0.25)
+    step = n_samples(rng.uniform(0.010, 0.022))
+    lo, hi = 1000, rng.uniform(2500, 4200)
+    n = n_samples(dur)
+    target = f = rng.uniform(lo, hi)
+    glide = 1 - math.exp(-1 / n_samples(0.003))
+    freqs = []
+    for i in range(n):
+        if i % step == 0:
+            target = rng.uniform(lo, hi)
+        f += (target - f) * glide
+        freqs.append(f)
+    a = osc(freqs)
+    b = osc([v * 1.5 for v in freqs])
+    x = [0.6 * a[i] + 0.8 * a[i] * b[i] for i in range(n)]
+    return edge_fade(x, 0.004, 0.010)
+
+
+def prim_whistle(rng):
+    dur = rng.uniform(0.12, 0.30)
+    f0, f1 = rng.uniform(1200, 2600), rng.uniform(1500, 3800)
+    vib_rate, vib_depth = rng.uniform(5, 8), rng.uniform(0.01, 0.03)
+    n = n_samples(dur)
+    freqs = []
+    for i in range(n):
+        u = 0.5 - 0.5 * math.cos(math.pi * i / n)
+        f = f0 + (f1 - f0) * u
+        freqs.append(f * (1 + vib_depth * math.sin(2 * math.pi * vib_rate * i / RATE)))
+    return edge_fade(osc(freqs, DROID_PARTIALS), 0.008, 0.020)
+
+
+PRIMITIVES = (
+    (prim_chirp, 4),
+    (prim_warble, 2),
+    (prim_blips, 3),
+    (prim_burble, 2),
+    (prim_whistle, 2),
+)
+
+
+def speaker_shape(x, peak=0.9):
+    """High-pass and treble shelf for the speaker, normalize, fade the edges."""
+    x = Biquad.highpass(HIGHPASS_HZ).run(x)
+    x = Biquad.high_shelf(SHELF_HZ, SHELF_DB).run(x)
+    edge_fade(x, 0.0005, 0.002)
+    m = max(abs(v) for v in x) or 1.0
+    x = [v * peak / m for v in x]
+    rms = math.sqrt(sum(v * v for v in x) / len(x))
+    if rms > RMS_LIMIT:
+        x = [v * RMS_LIMIT / rms for v in x]
+    return x
+
+
+def gen_droid(seed):
+    rng = random.Random(seed)
+    funcs = [f for f, w in PRIMITIVES for _ in range(w)]
+    parts = []
+    total = 0.0
+    for _ in range(rng.randint(2, 5)):
+        p = rng.choice(funcs)(rng)
+        parts.append(p)
+        total += len(p) / RATE
+        if total > 0.6:
+            break
+        parts.append(silence(rng.uniform(0.0, 0.035)))
+    return speaker_shape([v for p in parts for v in p])
 
 
 def read_wav(path):
@@ -188,6 +395,9 @@ def finish(vals, spec):
     fade = int(round(float(spec.get("fade_ms", 0 if loop else 2)) * RATE / 1000.0))
     fade = min(fade, len(vals) // 2)
 
+    dither = bool(spec.get("dither", spec["type"] != "tone"))
+    rng = random.Random(1)  # same dither every build
+
     out = bytearray()
     n = len(vals)
     for i, v in enumerate(vals):
@@ -197,8 +407,14 @@ def finish(vals, spec):
                 v *= i / fade
             elif i >= n - fade:
                 v *= (n - 1 - i) / fade
-        q = 128 + int(round(127.0 * max(-1.0, min(1.0, v))))
+        d = (rng.random() - rng.random()) if dither else 0.0  # TPDF dither
+        q = 128 + int(round(127.0 * max(-1.0, min(1.0, v)) + d))
         out.append(max(1, min(255, q)))
+    # begin and end exactly at silence, so nothing starts or ends with a step
+    for i in range(min(4, len(out))):
+        if fade:
+            out[i] = 128
+            out[-1 - i] = 128
     if not out:
         fail("sound '%s' is empty" % spec["name"])
     return bytes(out)
@@ -231,26 +447,39 @@ def main():
     if args.wav_dir:
         os.makedirs(args.wav_dir, exist_ok=True)
 
-    sounds = []
+    sounds = []  # (name, data)
+    groups = []  # (group name, [sound names])
     names = set()
     for spec in specs:
         name = spec.get("name", "")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             fail("bad or missing sound name: %r" % name)
-        if name in names:
-            fail("duplicate sound name '%s'" % name)
-        names.add(name)
         kind = spec.get("type")
-        if kind == "tone":
-            vals = gen_tone(spec)
-        elif kind == "wav":
-            vals = gen_wav(spec, base_dir)
+        if kind not in ("tone", "wav", "droid"):
+            fail("sound '%s': type must be 'tone', 'wav' or 'droid'" % name)
+
+        if kind == "droid":
+            count = int(spec.get("count", 1))
+            seed = int(spec.get("seed", 1000))
+            if count < 1:
+                fail("sound '%s': count must be at least 1" % name)
+            made = []
+            for i in range(count):
+                sub = "%s_%d" % (name, i) if count > 1 else name
+                made.append((sub, gen_droid(seed + i)))
+            if count > 1:
+                groups.append((name, [s for s, _ in made]))
         else:
-            fail("sound '%s': type must be 'tone' or 'wav'" % name)
-        data = finish(vals, spec)
-        sounds.append((name, data))
-        if args.wav_dir:
-            write_wav(os.path.join(args.wav_dir, name + ".wav"), data)
+            made = [(name, gen_tone(spec) if kind == "tone" else gen_wav(spec, base_dir))]
+
+        for sub, vals in made:
+            if sub in names:
+                fail("duplicate sound name '%s'" % sub)
+            names.add(sub)
+            data = finish(vals, dict(spec, name=sub))
+            sounds.append((sub, data))
+            if args.wav_dir:
+                write_wav(os.path.join(args.wav_dir, sub + ".wav"), data)
 
     with open(os.path.join(args.out_dir, "sounds.h"), "w") as h:
         h.write("// Generated by make_sounds.py from %s; do not edit.\n"
@@ -259,6 +488,10 @@ def main():
         for name, data in sounds:
             h.write("extern const AudioSound %s%s; // %d samples, %.0f ms\n"
                     % (args.prefix, name, len(data), len(data) * 1000.0 / RATE))
+        for gname, members in groups:
+            h.write("\n#define %s%s_count %d\n" % (args.prefix, gname, len(members)))
+            h.write("extern const AudioSound *const %s%s_list[]; // %s_0 ... %s_%d\n"
+                    % (args.prefix, gname, gname, gname, len(members) - 1))
 
     with open(os.path.join(args.out_dir, "sounds.cpp"), "w") as c:
         c.write("// Generated by make_sounds.py from %s; do not edit.\n"
@@ -271,6 +504,11 @@ def main():
             c.write("};\n")
             c.write("const AudioSound %s%s = {%s_data, sizeof(%s_data)};\n\n"
                     % (args.prefix, name, name, name))
+        for gname, members in groups:
+            c.write("const AudioSound *const %s%s_list[] = {\n" % (args.prefix, gname))
+            for m in members:
+                c.write("    &%s%s,\n" % (args.prefix, m))
+            c.write("};\n\n")
 
     total = sum(len(d) for _, d in sounds)
     print("make_sounds: %d sounds, %d bytes" % (len(sounds), total))
