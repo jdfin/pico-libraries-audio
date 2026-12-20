@@ -180,7 +180,7 @@ private:
     pio_sm_config _sm_cfg;
 
     uint8_t _ramp_buf[ramp_len];
-    alignas(16) uint8_t _tone_buf[tone_len];
+    alignas(tone_len) uint8_t _tone_buf[tone_len];  // DMA ring wraps on tone_len-byte boundaries
 
     static void dma_handler(intptr_t arg);
 
